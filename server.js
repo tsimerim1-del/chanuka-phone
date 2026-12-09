@@ -36,7 +36,7 @@ http.createServer((req, res) => {
     let pos = calls.findIndex(c => c.phone === phone) + 1;
     if (!pos) { calls.push({ phone, t: Date.now() }); pos = calls.length; }
     // בטקסט אסור נקודה ומקף
-    return send(res, 200, `id_list_message=t-שיחתך נקלטה אתם במקום ${pos} בהצלחה&go_to_folder=hangup`);
+    return send(res, 200, `id_list_message=t-אתה מספר ${pos} בהצלחה&go_to_folder=hangup`);
   }
 
   // המשחק שואל כל שנייה מי התקשר
