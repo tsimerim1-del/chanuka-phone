@@ -38,7 +38,7 @@ async function syncState() {
 let chain = Promise.resolve();
 function publish() {
   if (!YT) return;
-  chain = chain.then(() => yput(F_CALLS, JSON.stringify({ round, mode, calls }))).catch(e => console.log('publish failed', e.message));
+  chain = chain.then(() => yput(F_CALLS, JSON.stringify({ round, mode, calls, online: online() }))).catch(e => console.log('publish failed', e.message));
 }
 
 function send(res, code, body, type) {
@@ -47,7 +47,12 @@ function send(res, code, body, type) {
 }
 const bye = text => `id_list_message=t-${text}&go_to_folder=hangup`; // בטקסט אסור נקודה ומקף
 const WAIT_SEC = 60;                     // כמה שניות ממתינים ללחיצה לפני שמבקשים שוב
-const sessions = new Map();              // ApiCallId → {phone, n, wait}
+const sessions = new Map();              // ApiCallId → {phone, n, wait, seen}
+const ALIVE_MS = 150e3;                  // קו שלא פנה 150 שניות נחשב מנותק
+const online = () => [...new Set([...sessions.values()].filter(s => Date.now() - s.seen < ALIVE_MS).map(s => s.phone))];
+let lastOnline = '';
+function publishIfOnlineChanged() { const o = online().sort().join(','); if (o !== lastOnline) { lastOnline = o; publish(); } }
+setInterval(() => { for (const [k, s] of sessions) if (Date.now() - s.seen > 3 * ALIVE_MS) sessions.delete(k); publishIfOnlineChanged(); }, 20e3);
 // שדות read: שם,קיים,מקס,מינ,זמן,סוג,חסום*,חסום0,החלפה,מקשים,חזרות,ריק מותר,טקסט לריק,מקלדת,אישור
 function waitKey(s, msg) {
   s.n++; s.wait = 'buzz';
@@ -77,7 +82,7 @@ http.createServer(async (req, res) => {
 
   if (path === '/yemot') {
     const id = q.ApiCallId || '';
-    if (q.hangup === 'yes') { sessions.delete(id); return send(res, 200, ''); }
+    if (q.hangup === 'yes') { sessions.delete(id); send(res, 200, ''); return publishIfOnlineChanged(); }
     lastCall = Date.now();
     await syncState();
     const phone = norm(q.ApiPhone);
@@ -89,6 +94,7 @@ http.createServer(async (req, res) => {
       for (const key of Object.keys(q)) { const m = /^([BN])(\d+)$/.exec(key); if (m && +m[2] > k) { k = +m[2]; w = m[1]; } }
       if (k) { s = { phone, n: k, wait: w === 'N' ? 'count' : 'buzz' }; sessions.set(id, s); }
     }
+    if (s) { s.seen = Date.now(); publishIfOnlineChanged(); }
 
     if (s) {
       const v = q[(s.wait === 'count' ? 'N' : 'B') + s.n];
@@ -113,7 +119,7 @@ http.createServer(async (req, res) => {
     }
 
     // שיחה חדשה: נרשמת מיד (כמו קודם), ואז הקו נשאר פתוח
-    s = { phone, n: 0, wait: 'buzz' }; sessions.set(id, s);
+    s = { phone, n: 0, wait: 'buzz', seen: Date.now() }; sessions.set(id, s); publishIfOnlineChanged();
     if (mode === 'off' || mode === 'lock') return send(res, 200, waitKey(s, 'שלום הקו מחובר ונשאר פתוח'));
     if (mode === 'abcd') return send(res, 200, waitKey(s, 'שלום הקו מחובר'));
     if (mode === 'count') {
