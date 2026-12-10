@@ -13,7 +13,8 @@ const SELF = process.env.RENDER_EXTERNAL_URL || '';
 const YAPI = process.env.YEMOT_API || 'https://www.call2all.co.il/ym/api/';
 const F_STATE = 'ivr2:/chanuka_state.txt';         // המשחק כותב: שאלה, מצב, תשובות, תוצאות
 const F_CALLS = 'ivr2:/chanuka_calls.txt';         // השרת כותב: מי ענה ומי מחובר
-const WAIT_SEC = 15;                               // כל כמה שניות הקו "מתעורר" לבדוק אם יש שאלה חדשה
+const WAIT_SEC = 15;                               // כל כמה שניות הקו "מתעורר" לבדוק אם יש שאלה חדשה (בלי קובץ שקט)
+const QUICK_SEC = 3;                               // עם קובץ quiet בשלוחה: בודקים בשקט כל 3 שניות
 const ALIVE_MS = 150e3;                            // קו שלא פנה 150 שניות נחשב מנותק
 const MODES = ['abcd', 'buzz', 'done', 'count', 'lock', 'off', 'first'];
 const NUM = ['אחת', 'שתיים', 'שלוש', 'ארבע'];
@@ -34,7 +35,7 @@ async function yput(what, contents) {
   await fetch(`${YAPI}UploadTextFile?${tok()}&what=${encodeURIComponent(what)}&contents=${encodeURIComponent(contents)}`, { signal: AbortSignal.timeout(6000) });
 }
 // מצב המשחק מגיע בשתי דרכים: ישירות מהמשחק (/state, מהיר) או מקובץ בימות המשיח (גיבוי)
-let lastDirect = 0;                                // מתי המשחק פנה אלינו ישירות לאחרונה
+let lastDirect = 0, lastSync = 0;                  // מתי המשחק פנה אלינו ישירות לאחרונה
 function applyState(s) {
   if (!s || !s.round) return;
   if (st.at && s.at && s.at < st.at) return;      // מצב ישן – מתעלמים
@@ -44,7 +45,8 @@ function applyState(s) {
 }
 async function syncState() {
   if (Date.now() - lastDirect < 5000) return;      // המשחק מחובר ישירות – אין צורך לשאול את ימות
-  if (!YT) return;
+  if (!YT || Date.now() - lastSync < 1000) return;  // לא יותר מפעם בשנייה
+  lastSync = Date.now();
   try { applyState(JSON.parse((await yget(F_STATE)) || '{}')); }
   catch (e) { console.log('state read failed', e.message); }
 }
@@ -111,13 +113,14 @@ function next(s, msg) {
   if (msg && msg.length) say.push(msg);
   const key = `${round}|${mode}|${st.res ? 'r' : ''}`;
   if (s.heard !== key) { s.heard = key; say.push(result(s.phone)); if (!s.got || !(msg && msg.length)) say.push(intro()); }
-  else if (!(msg && msg.length)) say.push(remind());
+  else if (!(msg && msg.length)) say.push(audio.has('quiet') ? [{ f: 'quiet' }] : remind());
   s.got = false;
   const text = render(say) || 't-ממתינים';
+  const sec = audio.has('quiet') ? QUICK_SEC : WAIT_SEC;
   s.n++;
-  if (mode === 'count') { s.wait = 'N'; return `read=${text}=N${s.n},,3,1,${WAIT_SEC},Number,yes,no,,,1,Ok,None,,no`; }
+  if (mode === 'count') { s.wait = 'N'; return `read=${text}=N${s.n},,3,1,${Math.max(sec, 10)},Number,yes,no,,,1,Ok,None,,no`; }
   s.wait = 'B';
-  return `read=${text}=B${s.n},,1,1,${WAIT_SEC},Digits,yes,no,,,1,Ok,None,,no`;
+  return `read=${text}=B${s.n},,1,1,${sec},Digits,yes,no,,,1,Ok,None,,no`;
 }
 // הקשה של משפחה
 function press(s, v) {
