@@ -29,7 +29,9 @@ async function syncState() {
   if (!YT) return;
   try {
     const s = JSON.parse((await yget(F_STATE)) || '{}');
-    if (s.round && s.round !== round) { round = s.round; mode = ['count', 'off'].includes(s.mode) ? s.mode : 'first'; calls = []; }
+    const m = ['count', 'off', 'abcd', 'lock'].includes(s.mode) ? s.mode : 'first';
+    if (s.round && s.round !== round) { round = s.round; mode = m; calls = []; }
+    else if (s.round === round) mode = m;
   } catch (e) { console.log('state read failed', e.message); }
 }
 // כותב למשחק את הרשימה (בתור, כדי שהעדכון האחרון תמיד ינצח)
@@ -49,8 +51,16 @@ const sessions = new Map();              // ApiCallId → {phone, n, wait}
 // שדות read: שם,קיים,מקס,מינ,זמן,סוג,חסום*,חסום0,החלפה,מקשים,חזרות,ריק מותר,טקסט לריק,מקלדת,אישור
 function waitKey(s, msg) {
   s.n++; s.wait = 'buzz';
-  const say = msg ? `${msg} כשיש לכם תשובה לחצו 1` : 'ממתינים';
+  const tail = { abcd: 'הקישו את התשובה מאחת עד ארבע', count: 'לדיווח מספר המילים לחצו 1', off: 'ממתינים לשאלה הבאה', lock: 'ממתינים לשאלה הבאה' }[mode] || 'כשיש לכם תשובה לחצו 1';
+  const say = msg ? `${msg} ${tail}` : 'ממתינים';
   return `read=t-${say}=B${s.n},,1,1,${WAIT_SEC},Digits,yes,no,,,1,Ok,None,,no`;
+}
+function answer(s, phone, v) {
+  const d = parseInt(String(v).replace(/\D/g, ''), 10);
+  if (!(d >= 1 && d <= 4)) return waitKey(s, 'הקישו מספר בין אחת לארבע');
+  if (calls.find(c => c.phone === phone)) return waitKey(s, 'כבר עניתם על השאלה הזו');
+  calls.push({ phone, t: Date.now(), a: d }); publish();
+  return waitKey(s, `תשובתכם נקלטה אתם במקום ${calls.length}`);
 }
 function askCount(s) {
   s.n++; s.wait = 'count';
@@ -90,6 +100,8 @@ http.createServer(async (req, res) => {
       }
       if (!pressed) return send(res, 200, waitKey(s, ''));          // לא לחצו – ממשיכים להמתין
       if (mode === 'off') return send(res, 200, waitKey(s, 'כרגע אין שאלה פתוחה לטלפון'));
+      if (mode === 'lock') return send(res, 200, waitKey(s, 'התשובה כבר נחשפה'));
+      if (mode === 'abcd') return send(res, 200, answer(s, phone, v));
       if (mode === 'count') {
         const old = calls.find(c => c.phone === phone);
         if (old) return send(res, 200, waitKey(s, `כבר דיווחתם ${old.n}`));
@@ -102,7 +114,8 @@ http.createServer(async (req, res) => {
 
     // שיחה חדשה: נרשמת מיד (כמו קודם), ואז הקו נשאר פתוח
     s = { phone, n: 0, wait: 'buzz' }; sessions.set(id, s);
-    if (mode === 'off') return send(res, 200, waitKey(s, 'שלום הקו מחובר ונשאר פתוח'));
+    if (mode === 'off' || mode === 'lock') return send(res, 200, waitKey(s, 'שלום הקו מחובר ונשאר פתוח'));
+    if (mode === 'abcd') return send(res, 200, waitKey(s, 'שלום הקו מחובר'));
     if (mode === 'count') {
       const old = calls.find(c => c.phone === phone);
       if (old) return send(res, 200, waitKey(s, `כבר דיווחתם ${old.n} הקו נשאר פתוח לשאלה הבאה`));
