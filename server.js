@@ -18,6 +18,7 @@ const QUICK_SEC = 3;                               // עם קובץ quiet בשל
 const aliveMs = () => audio.has('quiet') ? 25e3 : 150e3;   // קו שלא פנה זמן כזה נחשב מנותק
 const MODES = ['abcd', 'buzz', 'done', 'count', 'lock', 'off', 'first'];
 const NUM = ['אחת', 'שתיים', 'שלוש', 'ארבע'];
+const ACTIVE = ['abcd', 'buzz', 'done', 'count', 'first'];
 
 let round = 1, mode = 'off', calls = [], st = {}, lastCall = 0;
 const sessions = new Map();                        // ApiCallId → {phone, n, wait:'B'|'N', seen, heard}
@@ -39,8 +40,10 @@ let lastDirect = 0, lastSync = 0;                  // מתי המשחק פנה �
 function applyState(s) {
   if (!s || !s.round) return;
   if (st.at && s.at && s.at < st.at) return;      // מצב ישן – מתעלמים
+  const fresh = s.at !== st.at;
   if (s.round !== round) { round = s.round; calls = []; }
   mode = MODES.includes(s.mode) ? s.mode : 'off';
+  s.until = fresh ? (typeof s.left === 'number' ? Date.now() + s.left * 1000 : null) : st.until;
   st = s;
 }
 async function syncState() {
@@ -79,8 +82,19 @@ function publish() {
 function publishIfOnlineChanged() { const o = online().sort().join(','); if (o !== lastOnline) { lastOnline = o; publish(); } }
 setInterval(() => { for (const [k, s] of sessions) if (Date.now() - s.seen > 600e3) sessions.delete(k); publishIfOnlineChanged(); }, 5e3);
 
+// הזמן של השאלה נגמר (לפי השעון במשחק)
+const timeUp = () => ACTIVE.includes(mode) && st.until && Date.now() > st.until;
+// כמה שניות להמתין להקשה: בזמן שאלה פתוחה – עד סוף הזמן, ברצף (בלי רגעים "מתים")
+function waitSec(s) {
+  const quick = audio.has('quiet') ? QUICK_SEC : WAIT_SEC;
+  if (!ACTIVE.includes(mode) || timeUp() || calls.some(c => c.phone === s.phone)) return quick;
+  const min = mode === 'count' ? 10 : 3;
+  if (st.until) return Math.min(90, Math.max(min, Math.ceil((st.until - Date.now()) / 1000) + 1));
+  return Math.max(min, 30);
+}
 // מה שומעים כשמתחילה שאלה חדשה
 function intro() {
+  if (timeUp()) return [A('timeup', 'הזמן לשאלה הזו נגמר')];
   switch (mode) {
     case 'abcd': {
       const o = (st.opts || []).map((x, i) => ({ t: `לתשובה ${clean(x)} הקישו ${NUM[i]}` }));
@@ -111,12 +125,12 @@ function result(phone) {
 function next(s, msg) {
   const say = [];
   if (msg && msg.length) say.push(msg);
-  const key = `${round}|${mode}|${st.res ? 'r' : ''}`;
+  const key = `${round}|${mode}|${st.res ? 'r' : ''}|${timeUp() ? 't' : ''}`;
   if (s.heard !== key) { s.heard = key; say.push(result(s.phone)); if (!s.got || !(msg && msg.length)) say.push(intro()); }
   else if (!(msg && msg.length)) say.push(audio.has('quiet') ? [{ f: 'quiet' }] : remind());
   s.got = false;
   const text = render(say) || 't-ממתינים';
-  const sec = audio.has('quiet') ? QUICK_SEC : WAIT_SEC;
+  const sec = waitSec(s);
   s.n++;
   if (mode === 'count') { s.wait = 'N'; return `read=${text}=N${s.n},,3,1,${Math.max(sec, 10)},Number,yes,no,,,1,Ok,None,,no`; }
   s.wait = 'B';
@@ -128,6 +142,7 @@ function press(s, v) {
   const d = parseInt(String(v).replace(/\D/g, ''), 10);
   if (mode === 'count' && s.wait !== 'N') return [];        // עברנו למצב מספרים באמצע – מכריזים מחדש
   s.got = true;                                              // הייתה הקשה – אחרי התגובה לא צריך שוב את ההכרזה
+  if (timeUp() && !old) return [A('late', 'הזמן נגמר התשובה לא נקלטה')];
   const add = o => { calls.push(Object.assign({ phone, t: Date.now() }, o)); publish(); };
   const pos = () => calls.findIndex(c => c.phone === phone) + 1;
   switch (mode) {
