@@ -15,7 +15,7 @@ const F_STATE = 'ivr2:/chanuka_state.txt';         // המשחק כותב: שא�
 const F_CALLS = 'ivr2:/chanuka_calls.txt';         // השרת כותב: מי ענה ומי מחובר
 const WAIT_SEC = 15;                               // כל כמה שניות הקו "מתעורר" לבדוק אם יש שאלה חדשה (בלי קובץ שקט)
 const QUICK_SEC = 3;                               // עם קובץ quiet בשלוחה: בודקים בשקט כל 3 שניות
-const ALIVE_MS = 150e3;                            // קו שלא פנה 150 שניות נחשב מנותק
+const aliveMs = () => audio.has('quiet') ? 25e3 : 150e3;   // קו שלא פנה זמן כזה נחשב מנותק
 const MODES = ['abcd', 'buzz', 'done', 'count', 'lock', 'off', 'first'];
 const NUM = ['אחת', 'שתיים', 'שלוש', 'ארבע'];
 
@@ -70,14 +70,14 @@ const A = (key, text) => audio.has(key) ? { f: key } : { t: text };          // 
 const Nm = n => audio.has('n' + n) ? { f: 'n' + n } : { t: String(n) };      // מספר: n1, n2... אם הוקלטו
 const render = parts => parts.flat(Infinity).filter(x => x && (x.f || clean(x.t))).map(x => x.f ? 'f-' + x.f : 't-' + clean(x.t)).join('.');
 
-const online = () => [...new Set([...sessions.values()].filter(s => Date.now() - s.seen < ALIVE_MS).map(s => s.phone))];
+const online = () => [...new Set([...sessions.values()].filter(s => Date.now() - s.seen < aliveMs()).map(s => s.phone))];
 let chain = Promise.resolve(), lastOnline = '';
 function publish() {
   if (!YT) return;
   chain = chain.then(() => yput(F_CALLS, JSON.stringify({ round, mode, calls, online: online() }))).catch(e => console.log('publish failed', e.message));
 }
 function publishIfOnlineChanged() { const o = online().sort().join(','); if (o !== lastOnline) { lastOnline = o; publish(); } }
-setInterval(() => { for (const [k, s] of sessions) if (Date.now() - s.seen > 3 * ALIVE_MS) sessions.delete(k); publishIfOnlineChanged(); }, 20e3);
+setInterval(() => { for (const [k, s] of sessions) if (Date.now() - s.seen > 600e3) sessions.delete(k); publishIfOnlineChanged(); }, 5e3);
 
 // מה שומעים כשמתחילה שאלה חדשה
 function intro() {
@@ -149,7 +149,7 @@ function press(s, v) {
 }
 
 function send(res, code, body, type) {
-  res.writeHead(code, { 'Content-Type': (type || 'text/plain') + '; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store' });
+  res.writeHead(code, { 'Content-Type': (type || 'text/plain') + '; charset=utf-8', 'Access-Control-Allow-Origin': '*', 'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0', 'Pragma': 'no-cache', 'Expires': '0' });
   res.end(body);
 }
 
@@ -163,7 +163,7 @@ http.createServer(async (req, res) => {
 
   if (path === '/yemot') {
     const id = q.ApiCallId || '';
-    if (q.hangup === 'yes') { sessions.delete(id); send(res, 200, ''); return publishIfOnlineChanged(); }
+    if (q.hangup === 'yes') { console.log('hangup', norm(q.ApiPhone)); sessions.delete(id); send(res, 200, ''); return publishIfOnlineChanged(); }
     lastCall = Date.now();
     await syncState();
     const phone = norm(q.ApiPhone);
@@ -174,12 +174,13 @@ http.createServer(async (req, res) => {
       if (k) { s = { phone, n: k, wait: w, heard: '' }; sessions.set(id, s); }
     }
     if (!s) {                                     // שיחה חדשה
-      s = { phone, n: 0, wait: 'B', heard: '', seen: Date.now() }; sessions.set(id, s); publishIfOnlineChanged();
+      s = { phone, n: 0, wait: 'B', heard: '', seen: Date.now() }; sessions.set(id, s); publishIfOnlineChanged(); console.log('call', phone, 'mode', mode);
       return send(res, 200, next(s, [A('welcome', 'שלום הקו מחובר השאירו אותו פתוח')]));
     }
     s.seen = Date.now(); publishIfOnlineChanged();
     const v = q[s.wait + s.n];
     const pressed = v !== undefined && v !== '' && v !== 'None';
+    if (pressed) console.log('press', phone, v, 'mode', mode, 'round', round);
     return send(res, 200, next(s, pressed ? press(s, v) : []));
   }
 
