@@ -11,7 +11,6 @@ const F_STATE = 'ivr2:/chanuka_state.txt';         // המשחק כותב: מס�
 const F_CALLS = 'ivr2:/chanuka_calls.txt';         // השרת כותב: רשימת המתקשרים
 
 let round = 1, mode = 'first', calls = [];
-const seen = new Set();
 let lastCall = 0;
 
 const norm = p => { p = String(p || '').replace(/\D/g, ''); if (p.startsWith('972')) p = '0' + p.slice(3); return p; };
@@ -30,7 +29,7 @@ async function syncState() {
   if (!YT) return;
   try {
     const s = JSON.parse((await yget(F_STATE)) || '{}');
-    if (s.round && s.round !== round) { round = s.round; mode = s.mode === 'count' ? 'count' : 'first'; calls = []; seen.clear(); }
+    if (s.round && s.round !== round) { round = s.round; mode = ['count', 'off'].includes(s.mode) ? s.mode : 'first'; calls = []; }
   } catch (e) { console.log('state read failed', e.message); }
 }
 // כותב למשחק את הרשימה (בתור, כדי שהעדכון האחרון תמיד ינצח)
@@ -45,6 +44,18 @@ function send(res, code, body, type) {
   res.end(body);
 }
 const bye = text => `id_list_message=t-${text}&go_to_folder=hangup`; // בטקסט אסור נקודה ומקף
+const WAIT_SEC = 60;                     // כמה שניות ממתינים ללחיצה לפני שמבקשים שוב
+const sessions = new Map();              // ApiCallId → {phone, n, wait}
+// שדות read: שם,קיים,מקס,מינ,זמן,סוג,חסום*,חסום0,החלפה,מקשים,חזרות,ריק מותר,טקסט לריק,מקלדת,אישור
+function waitKey(s, msg) {
+  s.n++; s.wait = 'buzz';
+  const say = msg ? `${msg} כשיש לכם תשובה לחצו 1` : 'ממתינים';
+  return `read=t-${say}=B${s.n},,1,1,${WAIT_SEC},Digits,yes,no,,,1,Ok,None,,no`;
+}
+function askCount(s) {
+  s.n++; s.wait = 'count';
+  return `read=t-הקישו את מספר המילים ובסיום הקישו סולמית=N${s.n},,3,1,20,Number,yes,no,,,1,Ok,None,,no`;
+}
 
 http.createServer(async (req, res) => {
   const u = new URL(req.url, 'http://x');
@@ -55,33 +66,56 @@ http.createServer(async (req, res) => {
   if (!KEY || q.key !== KEY) return send(res, 403, 'סיסמה שגויה');
 
   if (path === '/yemot') {
-    if (q.hangup === 'yes') return send(res, 200, '');
+    const id = q.ApiCallId || '';
+    if (q.hangup === 'yes') { sessions.delete(id); return send(res, 200, ''); }
     lastCall = Date.now();
     await syncState();
-    const id = q.ApiCallId || '';
     const phone = norm(q.ApiPhone);
-    const old = calls.find(c => c.phone === phone);
 
-    if (mode === 'count') {
-      if (old) return send(res, 200, bye(`כבר דיווחתם ${old.n} בהצלחה`));
-      const n = parseInt(String(q.Count || '').replace(/\D/g, ''), 10);
-      if (isNaN(n)) return send(res, 200, 'read=t-הקישו את המספר ובסיום הקישו סולמית=Count,,3,1,15,Number,yes,no,,,,,,,no');
-      calls.push({ phone, t: Date.now(), n });
-      send(res, 200, bye(`קיבלנו ${n} בהצלחה`));
-      return publish();
+    // שיחה שכבר פתוחה (קו פתוח): מוצאים את השאלה האחרונה ששאלנו את המתקשר
+    let s = sessions.get(id);
+    if (!s) {                                   // אחרי הפעלה מחדש של השרת – משחזרים לפי הפרמטרים שימות שולחת
+      let k = 0, w = '';
+      for (const key of Object.keys(q)) { const m = /^([BN])(\d+)$/.exec(key); if (m && +m[2] > k) { k = +m[2]; w = m[1]; } }
+      if (k) { s = { phone, n: k, wait: w === 'N' ? 'count' : 'buzz' }; sessions.set(id, s); }
     }
 
-    if (id && seen.has(id)) return send(res, 200, 'go_to_folder=hangup');
-    if (id) seen.add(id);
-    if (!old) calls.push({ phone, t: Date.now() });
+    if (s) {
+      const v = q[(s.wait === 'count' ? 'N' : 'B') + s.n];
+      const pressed = v !== undefined && v !== '' && v !== 'None';
+      if (s.wait === 'count') {
+        const n = parseInt(String(v || '').replace(/\D/g, ''), 10);
+        if (mode === 'count' && pressed && !isNaN(n) && !calls.find(c => c.phone === phone)) { calls.push({ phone, t: Date.now(), n }); publish(); return send(res, 200, waitKey(s, `קיבלנו ${n}`)); }
+        return send(res, 200, waitKey(s, ''));
+      }
+      if (!pressed) return send(res, 200, waitKey(s, ''));          // לא לחצו – ממשיכים להמתין
+      if (mode === 'off') return send(res, 200, waitKey(s, 'כרגע אין שאלה פתוחה לטלפון'));
+      if (mode === 'count') {
+        const old = calls.find(c => c.phone === phone);
+        if (old) return send(res, 200, waitKey(s, `כבר דיווחתם ${old.n}`));
+        return send(res, 200, askCount(s));
+      }
+      if (!calls.find(c => c.phone === phone)) { calls.push({ phone, t: Date.now() }); publish(); }
+      const pos = calls.findIndex(c => c.phone === phone) + 1;
+      return send(res, 200, waitKey(s, `נקלט אתם במקום ${pos}`));
+    }
+
+    // שיחה חדשה: נרשמת מיד (כמו קודם), ואז הקו נשאר פתוח
+    s = { phone, n: 0, wait: 'buzz' }; sessions.set(id, s);
+    if (mode === 'off') return send(res, 200, waitKey(s, 'שלום הקו מחובר ונשאר פתוח'));
+    if (mode === 'count') {
+      const old = calls.find(c => c.phone === phone);
+      if (old) return send(res, 200, waitKey(s, `כבר דיווחתם ${old.n} הקו נשאר פתוח לשאלה הבאה`));
+      return send(res, 200, askCount(s));
+    }
+    if (!calls.find(c => c.phone === phone)) { calls.push({ phone, t: Date.now() }); publish(); }
     const pos = calls.findIndex(c => c.phone === phone) + 1;
-    send(res, 200, bye(`שיחתך נקלטה אתם במקום ${pos} בהצלחה`));
-    return publish();
+    return send(res, 200, waitKey(s, `שיחתך נקלטה אתם במקום ${pos} הקו נשאר פתוח`));
   }
 
   // גישה ישירה (אם הכתובת פתוחה בנטפרי) – נשאר לגיבוי
   if (path === '/calls') return send(res, 200, JSON.stringify({ round, mode, calls, now: Date.now() }), 'application/json');
-  if (path === '/reset') { round = Date.now(); calls = []; seen.clear(); mode = q.mode === 'count' ? 'count' : 'first'; publish(); return send(res, 200, JSON.stringify({ round, mode }), 'application/json'); }
+  if (path === '/reset') { round = Date.now(); calls = []; mode = q.mode === 'count' ? 'count' : 'first'; publish(); return send(res, 200, JSON.stringify({ round, mode }), 'application/json'); }
 
   send(res, 404, 'לא נמצא');
 }).listen(PORT, () => console.log('listening on ' + PORT));
