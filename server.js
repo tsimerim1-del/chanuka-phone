@@ -33,16 +33,41 @@ async function yget(what) {
 async function yput(what, contents) {
   await fetch(`${YAPI}UploadTextFile?${tok()}&what=${encodeURIComponent(what)}&contents=${encodeURIComponent(contents)}`, { signal: AbortSignal.timeout(6000) });
 }
+// מצב המשחק מגיע בשתי דרכים: ישירות מהמשחק (/state, מהיר) או מקובץ בימות המשיח (גיבוי)
+let lastDirect = 0;                                // מתי המשחק פנה אלינו ישירות לאחרונה
+function applyState(s) {
+  if (!s || !s.round) return;
+  if (st.at && s.at && s.at < st.at) return;      // מצב ישן – מתעלמים
+  if (s.round !== round) { round = s.round; calls = []; }
+  mode = MODES.includes(s.mode) ? s.mode : 'off';
+  st = s;
+}
 async function syncState() {
+  if (Date.now() - lastDirect < 5000) return;      // המשחק מחובר ישירות – אין צורך לשאול את ימות
+  if (!YT) return;
+  try { applyState(JSON.parse((await yget(F_STATE)) || '{}')); }
+  catch (e) { console.log('state read failed', e.message); }
+}
+// ===== הקלטות בקול שלכם =====
+// קובץ שמע בשלוחה הראשית בשם מהטבלה (למשל welcome) מושמע במקום ההקראה. מה שלא הוקלט – מוקרא.
+let audio = new Set();
+async function loadAudio() {
   if (!YT) return;
   try {
-    const s = JSON.parse((await yget(F_STATE)) || '{}');
-    if (!s.round) return;
-    if (s.round !== round) { round = s.round; calls = []; }
-    mode = MODES.includes(s.mode) ? s.mode : 'off';
-    st = s;
-  } catch (e) { console.log('state read failed', e.message); }
+    const r = await fetch(`${YAPI}GetIVR2Dir?${tok()}&path=${encodeURIComponent('ivr2:/')}`, { signal: AbortSignal.timeout(6000) });
+    const j = await r.json();
+    if (j.responseStatus === 'OK') {
+      const a = new Set((j.files || []).filter(f => !f.fileType || f.fileType === 'AUDIO').map(f => String(f.name).replace(/\.[^.]+$/, '').toLowerCase()));
+      if ([...a].join() !== [...audio].join()) console.log('recordings:', [...a].join(', ') || '(none)');
+      audio = a;
+    }
+  } catch (e) { console.log('recordings list failed', e.message); }
 }
+loadAudio(); setInterval(loadAudio, 60e3);
+const A = (key, text) => audio.has(key) ? { f: key } : { t: text };          // הקלטה אם קיימת, אחרת הקראה
+const Nm = n => audio.has('n' + n) ? { f: 'n' + n } : { t: String(n) };      // מספר: n1, n2... אם הוקלטו
+const render = parts => parts.flat(Infinity).filter(x => x && (x.f || clean(x.t))).map(x => x.f ? 'f-' + x.f : 't-' + clean(x.t)).join('.');
+
 const online = () => [...new Set([...sessions.values()].filter(s => Date.now() - s.seen < ALIVE_MS).map(s => s.phone))];
 let chain = Promise.resolve(), lastOnline = '';
 function publish() {
@@ -56,64 +81,67 @@ setInterval(() => { for (const [k, s] of sessions) if (Date.now() - s.seen > 3 *
 function intro() {
   switch (mode) {
     case 'abcd': {
-      const o = (st.opts || []).map((x, i) => `לתשובה ${clean(x)} הקישו ${NUM[i]}`).join(' ');
-      return `שאלת טריוויה ${o || 'הקישו את התשובה מאחת עד ארבע'}`;
+      const o = (st.opts || []).map((x, i) => ({ t: `לתשובה ${clean(x)} הקישו ${NUM[i]}` }));
+      return [A('trivia', 'שאלת טריוויה'), o.length ? o : { t: 'הקישו את התשובה מאחת עד ארבע' }];
     }
-    case 'buzz': return 'שאלה חדשה יודעים את התשובה הקישו אחת';
-    case 'done': return 'משימה חדשה ברגע שסיימתם הקישו אחת';
-    case 'count': return `${clean(st.ask) || 'הקישו את המספר שלכם'} ובסיום הקישו סולמית`;
-    case 'lock': return 'התשובות ננעלו';
-    case 'first': return 'כשיש לכם תשובה הקישו אחת';
-    default: return 'ממתינים לשאלה הבאה';
+    case 'buzz': return [A('riddle', 'שאלה חדשה יודעים את התשובה הקישו אחת')];
+    case 'done': return [A('task', 'משימה חדשה ברגע שסיימתם הקישו אחת')];
+    case 'count': return [audio.has('count') ? { f: 'count' } : { t: `${clean(st.ask) || 'הקישו את המספר שלכם'} ובסיום הקישו סולמית` }];
+    case 'lock': return [A('locked', 'התשובות ננעלו')];
+    case 'first': return [{ t: 'כשיש לכם תשובה הקישו אחת' }];
+    default: return [A('next', 'ממתינים לשאלה הבאה')];
   }
 }
 // תזכורת קצרה בזמן המתנה
 function remind() {
-  return { abcd: 'הקישו את התשובה מאחת עד ארבע', buzz: 'יודעים הקישו אחת', done: 'סיימתם הקישו אחת', count: 'הקישו את המספר וסולמית', first: 'הקישו אחת' }[mode] || 'ממתינים';
+  const t = { abcd: 'הקישו את התשובה מאחת עד ארבע', buzz: 'יודעים הקישו אחת', done: 'סיימתם הקישו אחת', count: 'הקישו את המספר וסולמית', first: 'הקישו אחת' }[mode];
+  return [t ? { t } : A('waiting', 'ממתינים')];
 }
 // כמה נקודות קיבלה המשפחה (המשחק כותב אחרי החישוב)
 function result(phone) {
-  if (mode !== 'lock' || !st.res || st.res[phone] === undefined) return '';
+  if (mode !== 'lock' || !st.res || st.res[phone] === undefined) return [];
   const v = st.res[phone];
-  return v > 0 ? `כל הכבוד קיבלתם ${v} נקודות` : v < 0 ? `לא נורא ירדו לכם ${-v} נקודות` : 'הפעם בלי נקודות';
+  if (v > 0) return [A('won', 'כל הכבוד קיבלתם'), { t: `${v} נקודות` }];
+  if (v < 0) return [A('lost', 'לא נורא ירדו לכם'), { t: `${-v} נקודות` }];
+  return [A('nopoints', 'הפעם בלי נקודות')];
 }
 // בונה את התשובה לימות: מה לומר עכשיו + המתנה להקשה הבאה
 function next(s, msg) {
   const say = [];
-  if (msg) say.push(msg);
+  if (msg && msg.length) say.push(msg);
   const key = `${round}|${mode}|${st.res ? 'r' : ''}`;
-  if (s.heard !== key) { s.heard = key; const r = result(s.phone); if (r) say.push(r); if (!s.got || !msg) say.push(intro()); }
-  else if (!msg) say.push(remind());
+  if (s.heard !== key) { s.heard = key; say.push(result(s.phone)); if (!s.got || !(msg && msg.length)) say.push(intro()); }
+  else if (!(msg && msg.length)) say.push(remind());
   s.got = false;
-  const text = clean(say.join(' ')) || 'ממתינים';
+  const text = render(say) || 't-ממתינים';
   s.n++;
-  if (mode === 'count') { s.wait = 'N'; return `read=t-${text}=N${s.n},,3,1,${WAIT_SEC},Number,yes,no,,,1,Ok,None,,no`; }
+  if (mode === 'count') { s.wait = 'N'; return `read=${text}=N${s.n},,3,1,${WAIT_SEC},Number,yes,no,,,1,Ok,None,,no`; }
   s.wait = 'B';
-  return `read=t-${text}=B${s.n},,1,1,${WAIT_SEC},Digits,yes,no,,,1,Ok,None,,no`;
+  return `read=${text}=B${s.n},,1,1,${WAIT_SEC},Digits,yes,no,,,1,Ok,None,,no`;
 }
 // הקשה של משפחה
 function press(s, v) {
   const phone = s.phone, old = calls.find(c => c.phone === phone);
   const d = parseInt(String(v).replace(/\D/g, ''), 10);
-  if (mode === 'count' && s.wait !== 'N') return '';        // עברנו למצב מספרים באמצע – מכריזים מחדש
+  if (mode === 'count' && s.wait !== 'N') return [];        // עברנו למצב מספרים באמצע – מכריזים מחדש
   s.got = true;                                              // הייתה הקשה – אחרי התגובה לא צריך שוב את ההכרזה
   const add = o => { calls.push(Object.assign({ phone, t: Date.now() }, o)); publish(); };
   const pos = () => calls.findIndex(c => c.phone === phone) + 1;
   switch (mode) {
     case 'abcd':
-      if (!(d >= 1 && d <= 4)) return 'הקישו מספר בין אחת לארבע';
-      if (old) return 'כבר עניתם על השאלה הזו';
-      add({ a: d }); return `תשובתכם נקלטה אתם במקום ${calls.length}`;
+      if (!(d >= 1 && d <= 4)) return [A('badkey', 'הקישו מספר בין אחת לארבע')];
+      if (old) return [A('again', 'כבר עניתם על השאלה הזו')];
+      add({ a: d }); return [A('answered', 'תשובתכם נקלטה אתם במקום'), Nm(calls.length)];
     case 'count':
-      if (isNaN(d)) return '';
-      if (old) return `כבר דיווחתם ${old.n}`;
-      add({ n: d }); return `קיבלנו ${d}`;
+      if (isNaN(d)) return [];
+      if (old) return [A('reported', 'כבר דיווחתם'), { t: String(old.n) }];
+      add({ n: d }); return [A('gotnum', 'קיבלנו'), { t: String(d) }];
     case 'buzz': case 'first':
-      if (!old) add({}); return `נקלט אתם במקום ${pos()}`;
+      if (!old) add({}); return [A('buzzed', 'נקלט אתם במקום'), Nm(pos())];
     case 'done':
-      if (!old) add({}); return `כל הכבוד סיימתם במקום ${pos()}`;
-    case 'lock': return 'התשובות כבר ננעלו';
-    default: return 'כרגע אין שאלה פתוחה';
+      if (!old) add({}); return [A('finished', 'כל הכבוד סיימתם במקום'), Nm(pos())];
+    case 'lock': return [A('closed', 'התשובות כבר ננעלו')];
+    default: return [A('noq', 'כרגע אין שאלה פתוחה')];
   }
 }
 
@@ -144,15 +172,20 @@ http.createServer(async (req, res) => {
     }
     if (!s) {                                     // שיחה חדשה
       s = { phone, n: 0, wait: 'B', heard: '', seen: Date.now() }; sessions.set(id, s); publishIfOnlineChanged();
-      return send(res, 200, next(s, 'שלום הקו מחובר השאירו אותו פתוח'));
+      return send(res, 200, next(s, [A('welcome', 'שלום הקו מחובר השאירו אותו פתוח')]));
     }
     s.seen = Date.now(); publishIfOnlineChanged();
     const v = q[s.wait + s.n];
     const pressed = v !== undefined && v !== '' && v !== 'None';
-    return send(res, 200, next(s, pressed ? press(s, v) : ''));
+    return send(res, 200, next(s, pressed ? press(s, v) : []));
   }
 
-  if (path === '/calls') return send(res, 200, JSON.stringify({ round, mode, calls, online: online() }), 'application/json');
+  // חיבור ישיר מהמשחק
+  if (path === '/calls') { lastDirect = Date.now(); return send(res, 200, JSON.stringify({ round, mode, calls, online: online() }), 'application/json'); }
+  if (path === '/state') {
+    try { applyState(JSON.parse(q.s || '{}')); lastDirect = Date.now(); return send(res, 200, JSON.stringify({ ok: true, round }), 'application/json'); }
+    catch (e) { return send(res, 400, JSON.stringify({ ok: false }), 'application/json'); }
+  }
   send(res, 404, 'לא נמצא');
 }).listen(PORT, () => console.log('listening on ' + PORT));
 
