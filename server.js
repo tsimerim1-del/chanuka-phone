@@ -122,17 +122,28 @@ function result(phone) {
   return [A('nopoints', 'הפעם בלי נקודות')];
 }
 // בונה את התשובה לימות: מה לומר עכשיו + המתנה להקשה הבאה
+// ימות המשיח שולחת בכל פנייה את כל ההקשות הקודמות של השיחה, והכתובת מתארכת עם הזמן.
+// אחרי הרבה סבבים הכתובת ארוכה מדי וההקשות מפסיקות להגיע – לכן מדי פעם, בזמן המתנה, "נכנסים מחדש" לשלוחה
+// (בלי לנתק ובלי לשמוע כלום) וכך הרשימה מתאפסת.
+const RESET_EVERY = +process.env.RESET_EVERY || 20;
+const RESET_FOLDER = process.env.RESET_FOLDER || '/';
 function next(s, msg) {
   const say = [];
   if (msg && msg.length) say.push(msg);
   const key = `${round}|${mode}|${st.res ? 'r' : ''}|${timeUp() ? 't' : ''}`;
+  let idle = false;
   if (s.heard !== key) { s.heard = key; say.push(result(s.phone)); if (!s.got || !(msg && msg.length)) say.push(intro()); }
-  else if (!(msg && msg.length)) say.push(audio.has('quiet') ? [{ f: 'quiet' }] : remind());
+  else if (!(msg && msg.length)) { idle = true; say.push(audio.has('quiet') ? [{ f: 'quiet' }] : remind()); }
+  const quiet = !ACTIVE.includes(mode) || timeUp() || calls.some(c => c.phone === s.phone);
+  if (idle && quiet && s.n - (s.base || 0) >= RESET_EVERY) {   // איפוס הרשימה של ימות
+    s.base = s.n; s.reset = Date.now(); s.got = false; console.log('reset', s.phone, s.n);
+    return `go_to_folder=${RESET_FOLDER}`;
+  }
   s.got = false;
   const text = render(say) || 't-ממתינים';
   const sec = waitSec(s);
   s.n++;
-  if (mode === 'count') { s.wait = 'N'; return `read=${text}=N${s.n},,3,1,${Math.max(sec, 10)},Number,yes,no,,,1,Ok,None,,no`; }
+  if (mode === 'count') { s.wait = 'N'; return `read=${text}=N${s.n},,3,1,8,Number,yes,no,,,1,Ok,None,,no`; }   // 8 שניות: מספר בלי סולמית נקלט אחרי רגע
   s.wait = 'B';
   return `read=${text}=B${s.n},,1,1,${sec},Digits,yes,no,,,1,Ok,None,,no`;
 }
@@ -187,6 +198,9 @@ http.createServer(async (req, res) => {
       let k = 0, w = '';
       for (const key of Object.keys(q)) { const m = /^([BN])(\d+)$/.exec(key); if (m && +m[2] > k) { k = +m[2]; w = m[1]; } }
       if (k) { s = { phone, n: k, wait: w, heard: '' }; sessions.set(id, s); }
+    }
+    if (!s) {                                     // אחרי איפוס – אותה שיחה חוזרת (אולי עם מזהה אחר)
+      for (const [oid, o] of sessions) if (o.phone === phone && o.reset && Date.now() - o.reset < 20000) { sessions.delete(oid); s = o; sessions.set(id, s); break; }
     }
     if (!s) {                                     // שיחה חדשה
       s = { phone, n: 0, wait: 'B', heard: '', seen: Date.now() }; sessions.set(id, s); publishIfOnlineChanged(); console.log('call', phone, 'mode', mode);
