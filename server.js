@@ -24,7 +24,7 @@ let round = 1, mode = 'off', calls = [], st = {}, lastCall = 0;
 const sessions = new Map();                        // ApiCallId → {phone, n, wait:'B'|'N', seen, heard}
 
 const norm = p => { p = String(p || '').replace(/\D/g, ''); if (p.startsWith('972')) p = '0' + p.slice(3); return p; };
-const clean = t => String(t || '').replace(/[.\-־"'`׳״,:;!?()[\]{}=&%#*+/\\|<>]/g, ' ').replace(/\s+/g, ' ').trim(); // טקסט בטוח להקראה
+const clean = t => String(t || '').replace(/([א-ת])["״׳'](?=[א-ת])/g, '$1').replace(/[.\-־"'`׳״,:;!?()[\]{}=&%#*+/\\|<>]/g, ' ').replace(/\s+/g, ' ').trim(); // טקסט בטוח להקראה
 const tok = () => 'token=' + encodeURIComponent(YT);
 
 async function yget(what) {
@@ -95,14 +95,15 @@ function waitSec(s) {
 // מה שומעים כשמתחילה שאלה חדשה
 function intro() {
   if (timeUp()) return [A('timeup', 'הזמן לשאלה הזו נגמר')];
+  const Q = st.q ? [{ t: st.q }] : [];             // הקראת השאלה עצמה (אם המשחק שלח אותה)
   switch (mode) {
     case 'abcd': {
       const o = (st.opts || []).map((x, i) => ({ t: `לתשובה ${clean(x)} הקישו ${NUM[i]}` }));
-      return [A('trivia', 'שאלת טריוויה'), o.length ? o : { t: 'הקישו את התשובה מאחת עד ארבע' }];
+      return [A('trivia', 'שאלת טריוויה'), Q, o.length ? o : { t: 'הקישו את התשובה מאחת עד ארבע' }];
     }
-    case 'buzz': return [A('riddle', 'שאלה חדשה יודעים את התשובה הקישו אחת')];
-    case 'done': return [A('task', 'משימה חדשה ברגע שסיימתם הקישו אחת')];
-    case 'count': return [audio.has('count') ? { f: 'count' } : { t: `${clean(st.ask) || 'הקישו את המספר שלכם'} ובסיום הקישו סולמית` }];
+    case 'buzz': return Q.length ? [A('riddle', 'שאלה חדשה'), Q, { t: 'יודעים את התשובה הקישו אחת' }] : [A('riddle', 'שאלה חדשה יודעים את התשובה הקישו אחת')];
+    case 'done': return Q.length ? [A('task', 'משימה חדשה'), Q, { t: 'ברגע שסיימתם הקישו אחת' }] : [A('task', 'משימה חדשה ברגע שסיימתם הקישו אחת')];
+    case 'count': return [Q, audio.has('count') ? { f: 'count' } : { t: `${clean(st.ask) || 'הקישו את המספר שלכם'} ובסיום הקישו סולמית` }];
     case 'lock': return [A('locked', 'התשובות ננעלו')];
     case 'first': return [{ t: 'כשיש לכם תשובה הקישו אחת' }];
     default: return [A('next', 'ממתינים לשאלה הבאה')];
